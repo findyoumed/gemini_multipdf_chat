@@ -17,8 +17,15 @@ from langchain_core.prompts import PromptTemplate
 from dotenv import load_dotenv
 
 load_dotenv()
-os.getenv("GOOGLE_API_KEY")
-genai.configure(api_key=os.getenv("GOOGLE_API_KEY"))
+
+
+def get_api_key():
+    return st.session_state.get("google_api_key") or os.getenv("GOOGLE_API_KEY")
+
+
+def configure_genai(api_key):
+    if api_key:
+        genai.configure(api_key=api_key)
 
 # read all pdf files and return text
 
@@ -43,13 +50,16 @@ def get_text_chunks(text):
 # get embeddings for each chunk
 
 
-def get_vector_store(chunks):
+def get_vector_store(chunks, api_key):
     if not chunks:
         st.error("No text chunks to process. The PDF might be empty or unreadable.")
         return False
     try:
+        configure_genai(api_key)
         embeddings = GoogleGenerativeAIEmbeddings(
-            model="models/embedding-001")  # type: ignore
+            model="models/embedding-001",
+            google_api_key=api_key,
+        )  # type: ignore
         vector_store = FAISS.from_texts(chunks, embedding=embeddings)
         vector_store.save_local("faiss_index")
         return True
@@ -63,7 +73,7 @@ def get_vector_store(chunks):
         return False
 
 
-def get_conversational_chain():
+def get_conversational_chain(api_key):
     prompt_template = """
     Answer the question as detailed as possible from the provided context, make sure to provide all the details, if the answer is not in
     provided context just say, "answer is not available in the context", don't provide the wrong answer\n\n
@@ -73,10 +83,12 @@ def get_conversational_chain():
     Answer:
     """
 
-    model = ChatGoogleGenerativeAI(model="gemini-pro",
-                                   client=genai,
-                                   temperature=0.3,
-                                   )
+    configure_genai(api_key)
+    model = ChatGoogleGenerativeAI(
+        model="gemini-2.5-flash",
+        google_api_key=api_key,
+        temperature=0.3,
+    )
     prompt = PromptTemplate(template=prompt_template,
                             input_variables=["context", "question"])
     chain = load_qa_chain(llm=model, chain_type="stuff", prompt=prompt)
@@ -88,15 +100,17 @@ def clear_chat_history():
         {"role": "assistant", "content": "upload some pdfs and ask me a question"}]
 
 
-def user_input(user_question):
+def user_input(user_question, api_key):
     try:
         embeddings = GoogleGenerativeAIEmbeddings(
-            model="models/embedding-001")  # type: ignore
+            model="models/embedding-001",
+            google_api_key=api_key,
+        )  # type: ignore
 
         new_db = FAISS.load_local("faiss_index", embeddings, allow_dangerous_deserialization=True) 
         docs = new_db.similarity_search(user_question)
 
-        chain = get_conversational_chain()
+        chain = get_conversational_chain(api_key)
 
         response = chain(
             {"input_documents": docs, "question": user_question}, return_only_outputs=True, )
@@ -126,14 +140,24 @@ def main():
     # Sidebar for uploading PDF files
     with st.sidebar:
         st.title("Menu:")
+        st.text_input(
+            "Google API Key",
+            type="password",
+            key="google_api_key",
+            help="Enter your Google API key to use Gemini.",
+        )
         pdf_docs = st.file_uploader(
             "Upload your PDF Files and Click on the Submit & Process Button", accept_multiple_files=True)
         if st.button("Submit & Process"):
             if pdf_docs:
                 with st.spinner("Processing..."):
+                    api_key = get_api_key()
+                    if not api_key:
+                        st.error("Please enter your Google API key before processing.")
+                        return
                     raw_text = get_pdf_text(pdf_docs)
                     text_chunks = get_text_chunks(raw_text)
-                    if get_vector_store(text_chunks):
+                    if get_vector_store(text_chunks, api_key):
                         st.success("Done")
             else:
                 st.error("Please upload at least one PDF file before processing.")
@@ -155,6 +179,10 @@ def main():
             st.write(message["content"])
 
     if prompt := st.chat_input():
+        api_key = get_api_key()
+        if not api_key:
+            st.error("Please enter your Google API key in the sidebar before asking a question.")
+            return
         st.session_state.messages.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
             st.write(prompt)
@@ -162,7 +190,7 @@ def main():
         # Get bot response for the user's question
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
-                response = user_input(prompt)
+                response = user_input(prompt, api_key)
                 placeholder = st.empty()
                 full_response = ''
                 if response and 'output_text' in response:
